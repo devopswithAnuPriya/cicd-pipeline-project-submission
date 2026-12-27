@@ -1,134 +1,161 @@
-# Student Registration System
+# Student Registration System: CI/CD Pipeline on AWS
+A Flask web application to manage student records, with MongoDB as the database. Users can add, view, update and delete students. Every push to `main` is tested, packaged with Docker, pushed to Amazon ECR and deployed to EC2 by GitHub Actions, followed by an email notification.
+# Features
+List, add, update and delete students
+`/health` endpoint that checks the MongoDB connection
+Automated tests with pytest and mongomock
+Docker image that runs Gunicorn as a non-root user
+Automated deployment with success and failure emails
 
-A simple **Flask** web application to manage student records with **MongoDB** as the backend database. Users can **add, view, update, and delete** student details.
+# Tech Stack
 
----
+- **Backend:** Python 3.12, Flask, Gunicorn
+- **Database:** MongoDB (Flask-PyMongo)
+- **Frontend:** HTML, Jinja2, Bootstrap 5
+- **Testing:** pytest, mongomock
+- **CI/CD:** GitHub Actions
+- **Cloud:** Amazon ECR, EC2, IAM, Elastic IP
 
-## Features
-
-* List all students on the home page
-* Add a new student
-* Update existing student details
-* Delete a student with confirmation
-* Simple and responsive UI using Bootstrap
-
----
-
-## Tech Stack
-
-* **Backend:** Python, Flask
-* **Database:** MongoDB (via Flask-PyMongo)
-* **Frontend:** HTML, Jinja2 templates, Bootstrap 5
-* **Environment Variables:** Managed via `.env` file
-
----
-
-## Setup Instructions
-
-### 1. Clone the repository
-
-```bash
-git clone <your-repo-url>
-cd <repo-folder>
+# Pipeline Flow
 ```
 
-### 2. Create and activate a virtual environment
-
+    A[Push to main] --> B[Run tests] --> C[Build Docker image] --> D[Push to ECR] --> E[Deploy to EC2] --> F[Email result]
+```
+A failed stage stops the later build and deploy stages, and the email is still sent.
+# Project Structure
+```
+.
+├── .github/workflows/ci-cd.yml
+├── templates/
+├── images/
+├── app.py
+├── test_app.py
+├── requirements.txt
+├── Dockerfile
+└── .dockerignore
+```
+# Run Locally
+## 1. Clone and create a virtual environment
 ```bash
+git clone https://github.com/devopswithAnuPriya/cicd-pipeline-project-submission.git
+cd cicd-pipeline-project-submission
 python -m venv venv
-# Activate venv
-# Windows:
-venv\Scripts\activate
-# Linux / Mac:
-source venv/bin/activate
-```
-
-### 3. Install dependencies
-
-```bash
+venv\Scripts\activate          # Windows
+source venv/bin/activate       # Linux / macOS
 pip install -r requirements.txt
 ```
-
-**`requirements.txt` example:**
-
-```
-Flask
-Flask-PyMongo
-python-dotenv
-bson
-```
-
-### 4. Configure environment variables
-
-Create a `.env` file in the project root:
-
+![Virtual environment](images/Picture1.png)
+## 2. Create a `.env` file
 ```
 MONGO_URI=<your-mongodb-connection-string>
 SECRET_KEY=<your-secret-key>
+MONGO_DBNAME=studentDB
 ```
-
-### 5. Run the application
-
+`MONGO_DBNAME` is optional. Never commit `.env`.
+## 3. Start the app
 ```bash
 python app.py
 ```
-
-Open your browser at: [http://localhost:8000](http://localhost:8000)
-
----
-
-## Project Structure
-
+Open http://localhost:5000. The health check is at http://localhost:5000/health and returns `"status": "ok"` when MongoDB is reachable.
+![Health check](images/Picture3.png)
+![Student list](images/Picture6.png)
+![Update student](images/Picture7.png)
+Data stored in MongoDB:
+![MongoDB data](images/Picture8.png)
+## 4. Run the tests
+```bash
+python -m pytest -v
 ```
-project/
-│
-├── templates/
-│   ├── base.html
-│   ├── index.html
-│   ├── add_student.html
-│   ├── update_student.html
-│
-├── app.py
-├── requirements.txt
-└── .env
+The app needs `MONGO_URI` and `SECRET_KEY` to start, so set them before testing. The tests use an in-memory database.
+![Test results](images/Picture9.png)
+# Run with Docker
+```bash
+docker build -t student-app .
+docker run -d -p 5000:5000 --env-file .env student-app
 ```
 
----
+# AWS Setup
+## 1. Create an ECR repository
+Create a private repository, for example `cicd-flask-project`.
+![ECR repository](images/Picture11.png)
+## 2. Create an IAM role for EC2
+Attach `AmazonEC2ContainerRegistryReadOnly` so the server can pull images.
+![EC2 IAM role](images/Picture12.png)
+## 3. Launch the EC2 instance
+Launch an Amazon Linux instance (t3.micro), assign the IAM role, and allow inbound ports 22 (SSH) and 5000 (app).
+![EC2 instance](images/Picture13.png)
+![Security group](images/Picture14.png)
+## 4. Attach an Elastic IP
+This keeps the server address the same after restarts.
+![Elastic IP](images/Picture15.png)
+## 5. Install Docker on EC2
+```bash
+sudo dnf install docker -y
+sudo systemctl start docker
+sudo systemctl enable docker
+sudo systemctl status docker
+sudo usermod -aG docker ec2-user
+newgrp docker
+docker --version
+```
+![Docker on EC2](images/Picture17.png)
+## 6. Create an IAM user for GitHub Actions
+Attach `AmazonEC2ContainerRegistryPowerUser` and create an access key.
+# Email Setup
+In your Google account, turn on 2-Step Verification and create an App Password. Use it as `SMTP_PASSWORD`.
+![Email Set Up](images/Picture10.png)
+# GitHub Actions Secrets
+Go to Settings → Secrets and variables → Actions and add:
 
-## Screenshots
+## GitHub Actions Secrets Configuration
 
-**Home Page**
-Lists all students with Edit/Delete buttons.
-- <img width="1902" height="607" alt="image" src="https://github.com/user-attachments/assets/a58a6a6d-4978-4769-8074-232e4d31e69d" />
+Configure the following secrets under **GitHub Repository → Settings → Secrets and variables → Actions → New repository secret**.
 
+| Secret Name | Description / Example Value |
+|---|---|
+| `AWS_ACCESS_KEY_ID` | IAM user access key ID |
+| `AWS_SECRET_ACCESS_KEY` | IAM user secret access key |
+| `AWS_REGION` | AWS region, e.g. `us-east-1` |
+| `ECR_REPOSITORY` | Amazon ECR repository name |
+| `EC2_HOST` | EC2 instance Elastic IP |
+| `EC2_USER` | `ec2-user` |
+| `EC2_SSH_KEY` | Private key of the EC2 key pair |
+| `MONGO_URI` | MongoDB Atlas connection string |
+| `SECRET_KEY` | Flask application secret key |
+| `SMTP_SERVER` | `smtp.gmail.com` |
+| `SMTP_USERNAME` | Sender Gmail address |
+| `SMTP_PASSWORD` | Gmail App Password |
+| `MAIL_TO` | Recipient email address |
 
-**Add Student**
-Form to add a new student.
-- <img width="1897" height="801" alt="image" src="https://github.com/user-attachments/assets/d65d25c3-ebb5-410a-adb1-e130ad7c5878" />
+# CI/CD Workflow
+The workflow is in `.github/workflows/ci-cd.yml` and runs on every push to `main`:
+Check out the code, set up Python and install dependencies.
+Run the tests.
+Log in to AWS and ECR.
+Build the image, tag it with the commit SHA and push it.
+SSH to EC2, pull the image and replace the `flask-app` container.
+Check that the home page responds (up to 30 attempts).
+Email the result, including any failed stage.
 
+# Results
 
-**Update Student**
-Form pre-filled with student details.
-- <img width="1905" height="897" alt="image" src="https://github.com/user-attachments/assets/04febf01-879f-431f-ab07-abcfb993acf1" />
+1. **Docker Image Successfully Pushed to Amazon ECR**
 
+   ![Images in ECR](images/Picture20.png)
 
+2. **Flask Application Successfully Deployed on AWS EC2**
 
----
+   ![App on EC2](images/Picture21.png)
 
-## Notes
+3. **Student Successfully Added to the Application on EC2**
 
-* Make sure MongoDB is running and accessible via the URI in `.env`
-* Delete action includes a confirmation page to prevent accidental deletion
-* Uses `ObjectId` from `bson` to work with MongoDB document IDs
-* If you use MongoDB Atlas on macOS, install dependencies again (`pip install -r requirements.txt`). This project now uses `certifi` CA bundle explicitly to avoid common TLS certificate verification failures with `pymongo`.
+   ![Student added on EC2](images/Picture23.png)
 
----
+4. **CI/CD Pipeline Success Email Notification**
 
-## License
+   ![Success email](images/Picture24.png)
 
-MIT License
+5. **CI/CD Pipeline Failure Email Notification**
 
----
-
-
+   ![Failure email](images/Picture25.png)
 
