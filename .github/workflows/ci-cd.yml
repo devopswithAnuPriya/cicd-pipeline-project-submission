@@ -7,32 +7,45 @@ on:
 
 concurrency:
   group: deploy-production
+  cancel-in-progress: false
 
 jobs:
   pipeline:
     runs-on: ubuntu-latest
+
     env:
       IMAGE_TAG: ${{ github.sha }}
 
     steps:
+      # 1. Checkout source code
       - name: Checkout
         id: checkout
         uses: actions/checkout@v4
 
+      # 2. Setup Python
       - name: Set up Python
         id: setup
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      # 3. Install dependencies
       - name: Install dependencies
         id: install
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
+      # 4. Run application tests
       - name: Test
         id: test
-        run: python -m pytest -v
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+        run: |
+          python -m pytest -v
 
+      # 5. Configure AWS credentials
       - name: Configure AWS credentials
         id: aws
         uses: aws-actions/configure-aws-credentials@v4
@@ -41,22 +54,28 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ secrets.AWS_REGION }}
 
+      # 6. Login to Amazon ECR
       - name: Log in to ECR
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
+      # 7. Build Docker image
       - name: Build
         id: build
         env:
           IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
-        run: docker build -t "$IMAGE" .
+        run: |
+          docker build -t "$IMAGE" .
 
+      # 8. Push image to ECR
       - name: Push to ECR
         id: push
         env:
           IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
-        run: docker push "$IMAGE"
+        run: |
+          docker push "$IMAGE"
 
+      # 9. Deploy application to EC2
       - name: Deploy to EC2
         id: deploy
         env:
@@ -66,6 +85,8 @@ jobs:
           MONGO_URI: ${{ secrets.MONGO_URI }}
           SECRET_KEY: ${{ secrets.SECRET_KEY }}
         run: |
+          set -e
+
           install -m 600 /dev/null key.pem
           printf '%s\n' "$SSH_KEY" > key.pem
 
@@ -78,8 +99,9 @@ jobs:
 
           ssh $SSH_OPTS "$TARGET" "bash deploy.sh '$IMAGE'"
 
+      # 10. Send success/failure email
       - name: Notify by email
-        if: ${{ !cancelled() }}
+        if: ${{ always() }}
         continue-on-error: true
         env:
           STATUS: ${{ job.status }}
@@ -95,7 +117,10 @@ jobs:
 
         run: |
           python3 - <<'PY'
-          import json, os, smtplib, ssl
+          import json
+          import os
+          import smtplib
+          import ssl
           from email.message import EmailMessage
 
           e = os.environ
@@ -106,7 +131,7 @@ jobs:
               "checkout": "Checkout",
               "setup": "Python setup",
               "install": "Install dependencies",
-              "test": "Tests",
+              "test": "Application tests",
               "aws": "AWS authentication",
               "ecr": "ECR login",
               "build": "Docker build",
@@ -115,25 +140,30 @@ jobs:
           }
 
           failed = next(
-              (label for key, label in stages.items()
-               if steps.get(key, {}).get("outcome") == "failure"),
-              "Pipeline setup"
+              (
+                  label for key, label in stages.items()
+                  if steps.get(key, {}).get("outcome") == "failure"
+              ),
+              "Pipeline setup or configuration"
           )
 
           if e["STATUS"] == "success":
               subject = f"SUCCESS: {sha[:7]} deployed from {e['BRANCH']}"
+
               body = (
-                  "Deployment succeeded!\n\n"
+                  "Flask application deployment succeeded!\n\n"
                   f"Commit: {sha}\n"
                   f"Branch: {e['BRANCH']}\n"
                   f"ECR Image: {e['REPO']}:{sha}\n"
                   f"EC2 Target: {e['TARGET']}\n"
                   f"Pipeline: {e['RUN_URL']}\n"
               )
+
           else:
               subject = f"FAILURE: {sha[:7]} on {e['BRANCH']}"
+
               body = (
-                  "Deployment pipeline failed.\n\n"
+                  "Flask application CI/CD pipeline failed.\n\n"
                   f"Failed stage: {failed}\n"
                   f"Commit: {sha}\n"
                   f"Branch: {e['BRANCH']}\n"
