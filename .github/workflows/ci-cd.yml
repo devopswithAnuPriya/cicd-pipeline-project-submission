@@ -18,7 +18,7 @@ jobs:
 
     steps:
       # 1. Checkout source code
-      - name: Checkout
+      - name: Checkout source code
         id: checkout
         uses: actions/checkout@v4
 
@@ -37,7 +37,7 @@ jobs:
           pip install -r requirements.txt
 
       # 4. Run application tests
-      - name: Test
+      - name: Run Flask application tests
         id: test
         env:
           MONGO_URI: ${{ secrets.MONGO_URI }}
@@ -55,12 +55,12 @@ jobs:
           aws-region: ${{ secrets.AWS_REGION }}
 
       # 6. Login to Amazon ECR
-      - name: Log in to ECR
+      - name: Login to Amazon ECR
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
       # 7. Build Docker image
-      - name: Build
+      - name: Build Docker image
         id: build
         env:
           IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
@@ -68,48 +68,106 @@ jobs:
           docker build -t "$IMAGE" .
 
       # 8. Push image to ECR
-      - name: Push to ECR
+      - name: Push Docker image to ECR
         id: push
         env:
           IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
         run: |
           docker push "$IMAGE"
 
-      # 9. Deploy application to EC2
-      - name: Deploy to EC2
+      # 9. Deploy directly to EC2 - no deploy.sh required
+      - name: Deploy Flask application to EC2
         id: deploy
         env:
           IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
           SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
           TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
           MONGO_URI: ${{ secrets.MONGO_URI }}
           SECRET_KEY: ${{ secrets.SECRET_KEY }}
         run: |
-          set -e
+          set -euo pipefail
 
+          # Prepare SSH private key
           install -m 600 /dev/null key.pem
           printf '%s\n' "$SSH_KEY" > key.pem
+          trap 'rm -f key.pem' EXIT
 
-          SSH_OPTS="-i key.pem -o StrictHostKeyChecking=accept-new"
+          SSH_OPTS=(-i key.pem -o StrictHostKeyChecking=accept-new)
 
+          # Transfer application environment variables securely
           printf 'MONGO_URI=%s\nSECRET_KEY=%s\n' "$MONGO_URI" "$SECRET_KEY" |
-            ssh $SSH_OPTS "$TARGET" 'umask 077; cat > app.env'
+            ssh "${SSH_OPTS[@]}" "$TARGET" 'umask 077; cat > app.env'
 
-          scp $SSH_OPTS scripts/deploy.sh "$TARGET:deploy.sh"
+          # Connect to EC2, authenticate with ECR, and deploy
+          ssh "${SSH_OPTS[@]}" "$TARGET" \
+            "bash -s -- '$IMAGE' '$AWS_REGION' '$ECR_REGISTRY'" <<'REMOTE'
+          set -euo pipefail
 
-          ssh $SSH_OPTS "$TARGET" "bash deploy.sh '$IMAGE'"
+          IMAGE="$1"
+          AWS_REGION="$2"
+          ECR_REGISTRY="$3"
 
-      # 10. Send success/failure email
-      - name: Notify by email
-        if: ${{ always() }}
+          echo "Starting EC2 deployment..."
+          echo "Docker image: $IMAGE"
+
+          # Authenticate EC2 with Amazon ECR using its IAM role
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+          # Download the new application image
+          docker pull "$IMAGE"
+
+          # Stop and remove the previous container if it exists
+          docker rm -f flask-app >/dev/null 2>&1 || true
+
+          # Start the new Flask application container
+          docker run -d \
+            --name flask-app \
+            --restart unless-stopped \
+            --env-file app.env \
+            -p 5000:5000 \
+            "$IMAGE"
+
+          # Verify that the application responds
+          echo "Checking Flask application health..."
+
+          HEALTHY=false
+
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:5000/ >/dev/null; then
+              HEALTHY=true
+              break
+            fi
+            echo "Waiting for application... attempt $attempt/30"
+            sleep 2
+          done
+
+          if [ "$HEALTHY" != "true" ]; then
+            echo "ERROR: Flask application health check failed."
+            docker logs --tail 100 flask-app || true
+            exit 1
+          fi
+
+          echo "SUCCESS: Flask application deployed and responding."
+          REMOTE
+
+          echo "EC2 deployment completed successfully."
+
+      # 10. Send success/failure email notification
+      - name: Send CI/CD email notification
+        if: ${{ !cancelled() }}
         continue-on-error: true
         env:
           STATUS: ${{ job.status }}
           STEPS: ${{ toJSON(steps) }}
+          IMAGE_TAG: ${{ github.sha }}
           BRANCH: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          TARGET: ${{ secrets.EC2_HOST }}
-          REPO: ${{ secrets.ECR_REPOSITORY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
           SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
@@ -121,65 +179,122 @@ jobs:
           import os
           import smtplib
           import ssl
+          from datetime import datetime, timezone
           from email.message import EmailMessage
 
-          e = os.environ
-          steps = json.loads(e["STEPS"])
-          sha = e["IMAGE_TAG"]
+          env = os.environ
+          steps = json.loads(env["STEPS"])
 
           stages = {
-              "checkout": "Checkout",
-              "setup": "Python setup",
-              "install": "Install dependencies",
-              "test": "Application tests",
+              "checkout": "Source code checkout",
+              "setup": "Python environment setup",
+              "install": "Dependency installation",
+              "test": "Flask application testing",
               "aws": "AWS authentication",
-              "ecr": "ECR login",
-              "build": "Docker build",
-              "push": "ECR push",
-              "deploy": "EC2 deployment"
+              "ecr": "Amazon ECR login",
+              "build": "Docker image build",
+              "push": "Docker image push to ECR",
+              "deploy": "EC2 application deployment"
           }
 
-          failed = next(
-              (
-                  label for key, label in stages.items()
-                  if steps.get(key, {}).get("outcome") == "failure"
-              ),
-              "Pipeline setup or configuration"
-          )
+          failed_stages = [
+              label
+              for key, label in stages.items()
+              if steps.get(key, {}).get("outcome") == "failure"
+          ]
 
-          if e["STATUS"] == "success":
-              subject = f"SUCCESS: {sha[:7]} deployed from {e['BRANCH']}"
-
-              body = (
-                  "Flask application deployment succeeded!\n\n"
-                  f"Commit: {sha}\n"
-                  f"Branch: {e['BRANCH']}\n"
-                  f"ECR Image: {e['REPO']}:{sha}\n"
-                  f"EC2 Target: {e['TARGET']}\n"
-                  f"Pipeline: {e['RUN_URL']}\n"
-              )
-
-          else:
-              subject = f"FAILURE: {sha[:7]} on {e['BRANCH']}"
-
-              body = (
-                  "Flask application CI/CD pipeline failed.\n\n"
-                  f"Failed stage: {failed}\n"
-                  f"Commit: {sha}\n"
-                  f"Branch: {e['BRANCH']}\n"
-                  f"Pipeline logs: {e['RUN_URL']}\n"
-              )
+          status = env["STATUS"].upper()
+          commit = env["IMAGE_TAG"]
+          timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
           msg = EmailMessage()
-          msg["Subject"] = subject
-          msg["From"] = e["SMTP_USERNAME"]
-          msg["To"] = e["MAIL_TO"]
+          msg["From"] = env["SMTP_USERNAME"]
+          msg["To"] = env["MAIL_TO"]
+
+          if status == "SUCCESS":
+              msg["Subject"] = f"SUCCESS: Flask CI/CD deployment - {commit[:7]}"
+
+              body = f"""
+          Hello,
+
+          GOOD NEWS! Your Flask application has been successfully deployed to AWS EC2.
+
+          DEPLOYMENT SUMMARY
+          ------------------------------
+          Status          : SUCCESS
+          Application     : Flask application
+          Repository      : {env["REPOSITORY"]}
+          Branch          : {env["BRANCH"]}
+          Commit ID       : {commit}
+          Docker Image    : {env["ECR_REPOSITORY"]}:{commit}
+          EC2 Server      : {env["EC2_HOST"]}
+          Deployment Time: {timestamp}
+
+          RESULT
+          ------------------------------
+          - Application tests completed successfully.
+          - Docker image was built and pushed to Amazon ECR.
+          - EC2 pulled the new Docker image.
+          - Flask container started successfully.
+          - Application health check passed.
+
+          Application URL:
+          http://{env["EC2_HOST"]}:5000/
+
+          GitHub Actions Run:
+          {env["RUN_URL"]}
+
+          Regards,
+          Flask CI/CD Automation
+          """
+
+          else:
+              failed_text = (
+                  "\n".join(f"- {stage}" for stage in failed_stages)
+                  if failed_stages
+                  else "- Pipeline setup, configuration, or another workflow error"
+              )
+
+              msg["Subject"] = f"FAILURE: Flask CI/CD pipeline - {commit[:7]}"
+
+              body = f"""
+          Hello,
+
+          ALERT! The Flask application CI/CD pipeline has failed.
+
+          FAILURE SUMMARY
+          ------------------------------
+          Status          : FAILURE
+          Repository      : {env["REPOSITORY"]}
+          Branch          : {env["BRANCH"]}
+          Commit ID       : {commit}
+          EC2 Server      : {env["EC2_HOST"]}
+          Failure Time    : {timestamp}
+
+          FAILED STAGE(S)
+          ------------------------------
+          {failed_text}
+
+          ACTION REQUIRED
+          ------------------------------
+          1. Open the GitHub Actions run link below.
+          2. Check the logs of the failed stage.
+          3. Correct the issue and push the changes again.
+          4. Verify that the next deployment succeeds.
+
+          GitHub Actions Logs:
+          {env["RUN_URL"]}
+
+          Regards,
+          Flask CI/CD Automation
+          """
+
           msg.set_content(body)
 
-          with smtplib.SMTP(e["SMTP_SERVER"], 587, timeout=30) as server:
+          with smtplib.SMTP(env["SMTP_SERVER"], 587, timeout=30) as server:
               server.starttls(context=ssl.create_default_context())
-              server.login(e["SMTP_USERNAME"], e["SMTP_PASSWORD"])
+              server.login(env["SMTP_USERNAME"], env["SMTP_PASSWORD"])
               server.send_message(msg)
 
-          print("Email notification sent successfully.")
+          print(f"{status}: Email notification sent.")
           PY
