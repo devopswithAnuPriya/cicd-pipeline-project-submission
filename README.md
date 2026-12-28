@@ -66,7 +66,6 @@ Data stored in MongoDB:
 ```bash
 python -m pytest -v
 ```
-The app needs `MONGO_URI` and `SECRET_KEY` to start, so set them before testing. The tests use an in-memory database.
 ![Test results](images/Picture9.png)
 # Run with Docker
 ```bash
