@@ -12,7 +12,7 @@ Automated deployment with success and failure emails
 - **Backend:** Python 3.12, Flask, Gunicorn
 - **Database:** MongoDB (Flask-PyMongo)
 - **Frontend:** HTML, Jinja2, Bootstrap 5
-- **Testing:** pytest, mongomock
+- **Testing:** pytest
 - **CI/CD:** GitHub Actions
 - **Cloud:** Amazon ECR, EC2, IAM, Elastic IP
 
@@ -45,14 +45,9 @@ source venv/bin/activate       # Linux / macOS
 pip install -r requirements.txt
 ```
 ![Virtual environment](images/Picture1.png)
-## 2. Create a `.env` file
-```
-MONGO_URI=<your-mongodb-connection-string>
-SECRET_KEY=<your-secret-key>
-MONGO_DBNAME=studentDB
-```
-`MONGO_DBNAME` is optional. Never commit `.env`.
-## 3. Start the app
+## 2. Adding Health Route to app.py
+![Virtual environment](images/Picture2.png)
+## 3. Testing the App Locally
 ```bash
 python app.py
 ```
@@ -60,18 +55,56 @@ Open http://localhost:5000. The health check is at http://localhost:5000/health 
 ![Health check](images/Picture3.png)
 ![Student list](images/Picture6.png)
 ![Update student](images/Picture7.png)
-Data stored in MongoDB:
+### Data stored in MongoDB:
 ![MongoDB data](images/Picture8.png)
 ## 4. Run the tests
 ```bash
 python -m pytest -v
 ```
 ![Test results](images/Picture9.png)
-# Run with Docker
-```bash
-docker build -t student-app .
-docker run -d -p 5000:5000 --env-file .env student-app
+## Dockerfile
+
+This Dockerfile containerizes the Flask application using Python 3.12, installs the required dependencies, configures a non-root user for security, and runs the application using Gunicorn.
+
+```dockerfile
+FROM python:3.12-slim
+
+# Set working directory
+WORKDIR /app
+
+# Prevent Python from generating bytecode
+ENV PYTHONDONTWRITEBYTECODE=1
+
+# Display Python logs immediately
+ENV PYTHONUNBUFFERED=1
+
+# Create non-root user
+RUN useradd -m appuser
+
+# Copy dependencies
+COPY requirements.txt .
+
+# Install dependencies
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy application files with correct ownership
+COPY --chown=appuser:appuser app.py .
+COPY --chown=appuser:appuser templates ./templates
+
+# Run as non-root user
+USER appuser
+
+# Application port
+EXPOSE 5000
+
+# Start Flask application using Gunicorn
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--threads", "4", "app:app"]
+
 ```
+
+# Email Setup
+In your Google account, turn on 2-Step Verification and create an App Password. Use it as `SMTP_PASSWORD`.
+![Email Set Up](images/Picture10.png)
 
 # AWS Setup
 ## 1. Create an ECR repository
@@ -98,17 +131,19 @@ newgrp docker
 docker --version
 ```
 ![Docker on EC2](images/Picture17.png)
-## 6. Create an IAM user for GitHub Actions
-Attach `AmazonEC2ContainerRegistryPowerUser` and create an access key.
-# Email Setup
-In your Google account, turn on 2-Step Verification and create an App Password. Use it as `SMTP_PASSWORD`.
-![Email Set Up](images/Picture10.png)
+
+
 # GitHub Actions Secrets
+
+### 1.	Attaching policy “AmazonEC2ContainerRegistryPowerUser” and creating an access key for GitHub Actions
+![Docker on EC2](images/Picture18.png)
+
 Go to Settings → Secrets and variables → Actions and add:
 
 ## GitHub Actions Secrets Configuration
 
 Configure the following secrets under **GitHub Repository → Settings → Secrets and variables → Actions → New repository secret**.
+![Docker on EC2](images/Picture19.png)
 
 | Secret Name | Description / Example Value |
 |---|---|
@@ -296,7 +331,7 @@ jobs:
           PY
 ```
 # Successful Pipeline Execution
- ![Images in ECR](images/Pipeline.png)
+ ![Pipeline Execution success](images/pipeline.png)
 
 # Results
 
@@ -312,7 +347,9 @@ jobs:
 
    ![Student added on EC2](images/Picture23.png)
    ![Student added on EC2](images/reg2.png)
-4. **Student Successfully Added to the Application on Mongodb**
+4. **Student records on Mongodb**
+
+   
    ![Student added on EC2](images/mongodb.png)
 
 5. **CI/CD Pipeline Success Email Notification**
