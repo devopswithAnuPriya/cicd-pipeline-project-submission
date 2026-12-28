@@ -137,6 +137,168 @@ SSH to EC2, pull the image and replace the `flask-app` container.
 Check that the home page responds (up to 30 attempts).
 Email the result, including any failed stage.
 
+## CI/CD Pipeline YAML
+
+The following GitHub Actions workflow automates the complete CI/CD process, including testing, Docker image creation, pushing the image to Amazon ECR, deploying the application on AWS EC2, and sending email notifications for success or failure.
+
+```yaml
+name: CI-CD
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+
+    env:
+      IMAGE_TAG: ${{ github.sha }}
+
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        id: setup
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        id: install
+        run: pip install -r requirements.txt
+
+      - name: Test
+        id: test
+        run: python -m pytest -v
+
+      - name: Configure AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build
+        id: build
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
+        run: docker build -t "$IMAGE" .
+
+      - name: Push to ECR
+        id: push
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
+        run: docker push "$IMAGE"
+
+      - name: Deploy to EC2
+        id: deploy
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+        run: |
+          install -m 600 /dev/null key.pem
+          printf '%s\n' "$SSH_KEY" > key.pem
+          SSH_OPTS="-i key.pem -o StrictHostKeyChecking=accept-new"
+
+          printf 'MONGO_URI=%s\nSECRET_KEY=%s\n' "$MONGO_URI" "$SECRET_KEY" |
+            ssh $SSH_OPTS "$TARGET" 'umask 077; cat > app.env'
+
+          scp $SSH_OPTS scripts/deploy.sh "$TARGET:deploy.sh"
+          ssh $SSH_OPTS "$TARGET" "bash deploy.sh '$IMAGE'"
+
+      - name: Notify by email
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          STATUS: ${{ job.status }}
+          STEPS: ${{ toJSON(steps) }}
+          BRANCH: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TARGET: ${{ secrets.EC2_HOST }}
+          REPO: ${{ secrets.ECR_REPOSITORY }}
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: |
+          python3 - <<'PY'
+          import json, os, smtplib, ssl
+          from email.message import EmailMessage
+
+          e = os.environ
+          steps = json.loads(e["STEPS"])
+          sha = e["IMAGE_TAG"]
+
+          stages = {
+              "checkout": "Checkout",
+              "setup": "Python setup",
+              "install": "Install dependencies",
+              "test": "Tests",
+              "aws": "AWS authentication",
+              "ecr": "ECR login",
+              "build": "Docker build",
+              "push": "ECR push",
+              "deploy": "EC2 deployment"
+          }
+
+          failed = next(
+              (label for key, label in stages.items()
+               if steps.get(key, {}).get("outcome") == "failure"),
+              "Pipeline setup"
+          )
+
+          if e["STATUS"] == "success":
+              subject = f"SUCCESS: {sha[:7]} deployed from {e['BRANCH']}"
+              body = (
+                  "Deployment succeeded!\n\n"
+                  f"Commit: {sha}\n"
+                  f"Branch: {e['BRANCH']}\n"
+                  f"ECR Image: {e['REPO']}:{sha}\n"
+                  f"EC2 Target: {e['TARGET']}\n"
+                  f"Pipeline: {e['RUN_URL']}\n"
+              )
+          else:
+              subject = f"FAILURE: {sha[:7]} on {e['BRANCH']}"
+              body = (
+                  "Deployment pipeline failed.\n\n"
+                  f"Failed stage: {failed}\n"
+                  f"Commit: {sha}\n"
+                  f"Branch: {e['BRANCH']}\n"
+                  f"Pipeline logs: {e['RUN_URL']}\n"
+              )
+
+          msg = EmailMessage()
+          msg["Subject"] = subject
+          msg["From"] = e["SMTP_USERNAME"]
+          msg["To"] = e["MAIL_TO"]
+          msg.set_content(body)
+
+          with smtplib.SMTP(e["SMTP_SERVER"], 587, timeout=30) as server:
+              server.starttls(context=ssl.create_default_context())
+              server.login(e["SMTP_USERNAME"], e["SMTP_PASSWORD"])
+              server.send_message(msg)
+
+          print("Email notification sent successfully.")
+          PY
+```
+# Successful Pipeline Execution
+ ![Images in ECR](images/Pipeline.png)
+
 # Results
 
 1. **Docker Image Successfully Pushed to Amazon ECR**
@@ -150,12 +312,15 @@ Email the result, including any failed stage.
 3. **Student Successfully Added to the Application on EC2**
 
    ![Student added on EC2](images/Picture23.png)
+   ![Student added on EC2](images/reg2.png)
+4. **Student Successfully Added to the Application on Mongodb**
+   ![Student added on EC2](images/mongodb.png)
 
-4. **CI/CD Pipeline Success Email Notification**
+5. **CI/CD Pipeline Success Email Notification**
 
    ![Success email](images/Picture24.png)
 
-5. **CI/CD Pipeline Failure Email Notification**
+6. **CI/CD Pipeline Failure Email Notification**
 
    ![Failure email](images/Picture25.png)
 
